@@ -3,7 +3,7 @@ completion_models:
   default_completion_model:
     type: litellm
     model_provider: openai
-    model: qwen3-it-4b-FLM
+    model: ${MEDHOP_COMPLETION_MODEL}
     auth_method: api_key
     api_key: ${GRAPHRAG_API_KEY}
     api_base: ${MODEL_URL}
@@ -23,10 +23,10 @@ embedding_models:
   default_embedding_model:
     type: litellm
     model_provider: openai
-    model: embed-gemma-300m-FLM
+    model: ${MEDHOP_EMBED_MODEL}
     auth_method: api_key
     api_key: ${GRAPHRAG_API_KEY}
-    api_base: ${MODEL_URL}
+    api_base: ${EMBED_URL}
     retry:
       type: exponential_backoff
       max_retries: 3

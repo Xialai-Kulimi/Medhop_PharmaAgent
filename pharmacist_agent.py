@@ -16,8 +16,8 @@ from workflow import key
 
 # The model now and then slips into simplified characters; each of these has a single traditional form.
 SIMPLIFIED = str.maketrans(
-    '时帮这个为说们会对没还药请医师处应该检过与问题关剂疗诊断给吗么从无现点种经认确实际结资库产证号读写录记单开项预览让将买卖补状态况变动议谢务显体压肾胆肠痒妇儿岁龄别类释带尽规则围严损伤险缓继续换选择输键钮页画图档汇导讯话语词错误败杂简适当间内线网统计东',
-    '時幫這個為說們會對沒還藥請醫師處應該檢過與問題關劑療診斷給嗎麼從無現點種經認確實際結資庫產證號讀寫錄記單開項預覽讓將買賣補狀態況變動議謝務顯體壓腎膽腸癢婦兒歲齡別類釋帶盡規則圍嚴損傷險緩繼續換選擇輸鍵鈕頁畫圖檔匯導訊話語詞錯誤敗雜簡適當間內線網統計東')
+    '时帮这个为说们会对没还药请医师处应该检过与问题关剂疗诊断给吗么从无现点种经认确实际结资库产证号读写录记单开项预览让将买卖补状态况变动议谢务显体压肾胆肠痒妇儿岁龄别类释带尽规则围严损伤险缓继续换选择输键钮页画图档汇导讯话语词错误败杂简适当间内线网统计东龈',
+    '時幫這個為說們會對沒還藥請醫師處應該檢過與問題關劑療診斷給嗎麼從無現點種經認確實際結資庫產證號讀寫錄記單開項預覽讓將買賣補狀態況變動議謝務顯體壓腎膽腸癢婦兒歲齡別類釋帶盡規則圍嚴損傷險緩繼續換選擇輸鍵鈕頁畫圖檔匯導訊話語詞錯誤敗雜簡適當間內線網統計東齦')
 
 
 def traditional(text):
@@ -26,7 +26,9 @@ def traditional(text):
 
 MAX_ROUNDS = 12
 LABEL_PART = 3500
-MEMORY_LIMIT = 16
+MEMORY_TURNS = 8
+MEMORY_TOOL_CHARS = 600
+MEMORY_REPLY_CHARS = 1200
 RUN_TTL = 1800
 RUNS, MEMORY = {}, {}
 # Patients the agent created in the current conversation; only their names may be corrected through the agent.
@@ -168,6 +170,26 @@ def compact(value):
 
 def strip_think(text):
     return re.sub(r'<think>.*?</think>', '', text or '', flags=re.S).strip()
+
+
+def trim_repeats(text):
+    """Cut a reply where the model started looping: from the first repeated line once lines start repeating, plus trailing filler."""
+    lines, seen, first_dup, dups = (text or '').split('\n'), set(), None, 0
+    for i, line in enumerate(lines):
+        key = compact(line)
+        if not key:
+            continue
+        if key in seen:
+            dups += 1
+            first_dup = i if first_dup is None else first_dup
+            if dups >= 2:
+                lines = lines[:first_dup]
+                break
+        else:
+            seen.add(key)
+    while lines and (not lines[-1].strip() or re.fullmatch(r'\s*[・•-]?\s*[（(][^（）()]{0,20}[)）]\s*', lines[-1])):
+        lines.pop()
+    return '\n'.join(lines).strip()
 
 
 def brief(patient):
@@ -640,20 +662,72 @@ def checked_citations(text, sources):
 
 
 def call_model(cfg, messages, first, final=False):
-    # The first round must pick a tool: without this the model answered drug questions from memory and invented citations.
-    choice = 'none' if final else 'required' if first else 'auto'
-    data = {'model': cfg['model'], 'messages': messages, 'tools': TOOLS, 'tool_choice': choice, 'temperature': 0,
+    choice = 'none' if final else cfg.get('first_tool_choice', 'required') if first else 'auto'
+    data = {'model': cfg['model'], 'messages': messages, 'tools': TOOLS, 'temperature': 0,
             'max_tokens': 1500, 'chat_template_kwargs': {'enable_thinking': False}, **cfg.get('options', {})}
-    request = urllib.request.Request(cfg['url'].rstrip('/') + '/chat/completions', data=json.dumps(data).encode(), headers=cfg['headers'])
+    url = cfg['url'].rstrip('/') + '/chat/completions'
+    if choice == 'required-then-auto':
+        message = _required_or_text(url, cfg['headers'], data)
+        if message is not None:
+            return message
+        choice = 'auto'
+    data['tool_choice'] = choice
+    request = urllib.request.Request(url, data=json.dumps(data).encode(), headers=cfg['headers'])
     with urllib.request.urlopen(request, timeout=120) as response:
         payload = json.load(response)
     return payload['choices'][0]['message']
 
 
+# llama.cpp can keep generating plain text until max_tokens while waiting for a required tool call.
+TEXT_BEFORE_TOOL_LIMIT = 80
+
+
+def _required_or_text(url, headers, data):
+    payload = {**data, 'tool_choice': 'required', 'stream': True}
+    request = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers)
+    content, calls = '', {}
+    with urllib.request.urlopen(request, timeout=120) as response:
+        for raw in response:
+            line = raw.decode('utf-8').strip()
+            if not line.startswith('data:'):
+                continue
+            event = line[5:].strip()
+            if event == '[DONE]':
+                break
+            choices = json.loads(event).get('choices') or []
+            if not choices:
+                continue
+            delta = choices[0].get('delta') or {}
+            content += delta.get('content') or ''
+            for part in delta.get('tool_calls') or []:
+                call = calls.setdefault(part.get('index', 0), {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}})
+                call['id'] = part.get('id') or call['id']
+                function = part.get('function') or {}
+                call['function']['name'] += function.get('name') or ''
+                call['function']['arguments'] += function.get('arguments') or ''
+            if not calls and len(strip_think(content)) > TEXT_BEFORE_TOOL_LIMIT:
+                return None
+    if calls:
+        return {'role': 'assistant', 'content': content, 'tool_calls': [calls[i] for i in sorted(calls)]}
+    return None
+
+
+# Words that report, or announce right now, a change to the record, a check or a lookup. After no tool ran they are not true:
+# Ornith also writes "我先幫阿公開始完整檢查" and stops there without calling the tool.
+_ACTS = '(?:加入|新增|建立|切換|更新|記錄|修改|停用|刪除|移除|開始|重新開始|執行|跑|寫入|查詢|查到|讀取|檢查)'
+CLAIMED_ACTION = re.compile(r'已(?:經)?(?:幫您|為您|幫你|替您)?' + _ACTS + r'|(?:我先|現在|馬上|立即|立刻|這就|我來|正在)(?:幫|為|替)?\S{0,6}?' + _ACTS)
+NO_TOOL_NUDGE = ('你剛才的回覆說已經做了、或正要去做某些動作，但這則訊息沒有呼叫任何工具，病歷沒有任何改變、也沒有查任何資料。'
+                 '請現在就呼叫對應的工具完成藥師要求的事；如果真的不需要任何工具，就重新回覆，並且不要說已經或正在做任何事。')
+NO_TOOL_NOTE = '（系統提醒：這則訊息沒有執行任何動作，病歷沒有變更，也沒有查詢資料；需要的話請再說一次要做的事。）'
+
+
 def run_agent(run, ctx, cfg):
     tools = Toolbox(ctx, run)
+    # Modes permitting a text-only first reply also enable the Ornith reply and memory fixes.
+    text_first = cfg.get('first_tool_choice') in ('auto', 'required-then-auto')
     with LOCK:
-        history = list(MEMORY.get(run.session, []))
+        memory = MEMORY.setdefault(run.session, [])
+        history = [m for turn in memory for m in (turn if text_first else (turn[0], turn[-1]))]
     run.said = [m['content'] for m in history if m['role'] == 'user']
     patient = ctx.store.active(run.session)
     context = '目前病人：' + (json.dumps(brief(patient), ensure_ascii=False) if patient else '無（尚未選擇病人）')
@@ -667,18 +741,28 @@ def run_agent(run, ctx, cfg):
         context += f'\n仿單原文：目前可檢索 {labels} 份（內建仿單與寫入藥品資料庫的資料）'
     # Chat templates such as Qwen's accept a single leading system message, so the live patient context rides along with it.
     messages = [{'role': 'system', 'content': SYSTEM + '\n\n' + context}, *history, {'role': 'user', 'content': run.message}]
+    turn_start = len(messages)
     thinking = run.step('藥師 Agent 判斷要做的事', cfg['model'], 'running')
     calls_made = 0
+    retry_round = None
     try:
         for round_index in range(MAX_ROUNDS):
             if run.stop.is_set():
                 break
-            message = call_model(cfg, messages, round_index == 0)
+            message = call_model(cfg, messages, round_index == 0 or round_index == retry_round)
             calls = message.get('tool_calls') or []
             content = strip_think(message.get('content') or '')
             if not calls:
                 # Earlier replies once carried tool notes; the model copied the format, so drop any such line.
                 content = re.sub(r'(?m)^\s*[\[（(]已執行工具[：:].*$', '', content).strip()
+                if text_first:
+                    content = trim_repeats(content)
+                    if not calls_made and CLAIMED_ACTION.search(traditional(content)):
+                        if retry_round is None:
+                            retry_round = round_index + 1
+                            messages += [{'role': 'assistant', 'content': content}, {'role': 'user', 'content': NO_TOOL_NUDGE}]
+                            continue
+                        content += '\n\n' + NO_TOOL_NOTE
                 run.reply = traditional(checked_citations(content, run.sources))
                 break
             messages.append({'role': 'assistant', 'content': content, 'tool_calls': calls})
@@ -701,6 +785,8 @@ def run_agent(run, ctx, cfg):
             if not run.stop.is_set():
                 try:
                     content = strip_think(call_model(cfg, messages + [{'role': 'user', 'content': '工具呼叫次數已用完。請不要再呼叫工具，直接用純文字說明這則訊息已經完成與尚未完成的事。'}], False, True).get('content') or '')
+                    if text_first:
+                        content = trim_repeats(content)
                     run.reply = traditional(checked_citations(content, run.sources)) if content.strip() else fallback
                 except Exception:
                     run.reply = fallback
@@ -729,10 +815,8 @@ def run_agent(run, ctx, cfg):
         except Exception as error:
             run.error = run.error or f'讀取病歷失敗：{error}'
         with LOCK:
-            memory = MEMORY.setdefault(run.session, [])
-            memory += [{'role': 'user', 'content': run.message[:4000]},
-                       {'role': 'assistant', 'content': run.reply or run.error or '（未回覆）'}]
-            del memory[:-MEMORY_LIMIT]
+            memory.append(remembered_turn(run, messages[turn_start:], limit_reply=text_first))
+            del memory[:-MEMORY_TURNS]
         status = 'cancelled' if run.stop.is_set() else 'error' if run.error and not run.reply else 'done'
         # The log is written before the run reports finished, so a reader polling the status always finds the entry.
         if getattr(ctx, 'log_run', None):
@@ -743,6 +827,30 @@ def run_agent(run, ctx, cfg):
         with run.lock:
             run.status = status
             run.finished = time.monotonic()
+
+
+def remembered_turn(run, done, limit_reply=True):
+    """Keep the pharmacist's words, paired calls and results, and the visible reply."""
+    turn = [{'role': 'user', 'content': run.message[:4000]}]
+    reply = run.reply or run.error or '（未回覆）'
+    if limit_reply:
+        reply = reply[:MEMORY_REPLY_CHARS]
+    for i, message in enumerate(done):
+        calls = message.get('tool_calls')
+        if not calls:
+            continue
+        # Results follow their calls in execution order. A stop may interrupt a batch.
+        answered, results = [], []
+        for call, result in zip(calls, done[i + 1:i + 1 + len(calls)]):
+            if result['role'] != 'tool' or result['tool_call_id'] != (call.get('id') or call['function']['name']):
+                break
+            answered.append(call)
+            results.append({**result, 'content': result['content'][:MEMORY_TOOL_CHARS]})
+        if answered:
+            turn.append({**message, 'content': message['content'][:MEMORY_REPLY_CHARS], 'tool_calls': answered})
+            turn.extend(results)
+    turn.append({'role': 'assistant', 'content': reply})
+    return turn
 
 
 def record(run, messages, status):

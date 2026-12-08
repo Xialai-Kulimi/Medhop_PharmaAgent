@@ -10,9 +10,15 @@ def graphrag(query,stop=None):
     python=os.environ.get('MEDHOP_PYTHON','')
     root=os.environ.get('MEDHOP_ROOT',str(ROOT/'data'/'medhop-worker'))
     if not python or not root:return {'status':'unavailable','reason':'尚未設定完整 MedHop GraphRAG worker；圖譜路徑檢索不等於完整 GraphRAG 模型推理。'}
+    (ROOT/'runtime').mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='medhop-',dir=ROOT/'runtime') as folder:
         output=Path(folder)/'result.json';log=Path(folder)/'worker.log'
-        env={**os.environ,'MEDLINK_RESULT_FILE':str(output),'PYTHONIOENCODING':'utf-8','GRAPHRAG_API_KEY':'local-only','MODEL_URL':os.environ.get('MODEL_URL','http://127.0.0.1:13305/api/v1')}
+        model_url=os.environ.get('MEDHOP_MODEL_URL') or os.environ.get('MODEL_URL','http://127.0.0.1:13305/api/v1')
+        env={**os.environ,'MEDLINK_RESULT_FILE':str(output),'PYTHONIOENCODING':'utf-8',
+             'GRAPHRAG_API_KEY':os.environ.get('MEDHOP_API_KEY') or os.environ.get('MODEL_API_KEY') or 'local-only',
+             'MODEL_URL':model_url,'EMBED_URL':os.environ.get('MEDHOP_EMBED_URL') or model_url,
+             'MEDHOP_COMPLETION_MODEL':os.environ.get('MEDHOP_COMPLETION_MODEL') or 'qwen3-it-4b-FLM',
+             'MEDHOP_EMBED_MODEL':os.environ.get('MEDHOP_EMBED_MODEL') or 'embed-gemma-300m-FLM'}
         with log.open('w',encoding='utf-8') as stream:
             proc=subprocess.Popen([python,str(ROOT/'vendor'/'medhop'/'medhop_query.py'),'--root',root,'--method','local','--response-type',RESPONSE_TYPE,query],cwd=ROOT,stdout=stream,stderr=stream,env=env,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
             deadline=time.monotonic()+150

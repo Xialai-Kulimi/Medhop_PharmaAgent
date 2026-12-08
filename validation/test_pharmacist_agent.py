@@ -1,6 +1,66 @@
 from pathlib import Path
+from io import BytesIO
+from unittest.mock import patch
 import os,sys,tempfile,json
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT));(ROOT/'runtime').mkdir(exist_ok=True)
+
+
+def check_ornith(client):
+    import asgi, pharmacist_agent as agent
+    from agent_harness import ask
+
+    with patch.dict(os.environ, {'AGENT_FIRST_TOOL_CHOICE':'required-then-auto', 'MODEL_REASONING_EFFORT':'none',
+                                 'AGENT_MODEL_OPTIONS':'{"temperature":0.7}'}):
+        cfg = asgi.agent_model()
+        assert cfg['options'] == {'reasoning_effort':'none', 'temperature':0.7}
+
+        def event(delta):
+            return ('data: ' + json.dumps({'choices':[{'delta':delta}]}) + '\n\n').encode()
+
+        long_text = BytesIO(event({'content':'字' * (agent.TEXT_BEFORE_TOOL_LIMIT + 1)}) + b'data: invalid\n')
+        answer = BytesIO(json.dumps({'choices':[{'message':{'content':'你好'}}]}).encode())
+        with patch.object(agent.urllib.request, 'urlopen', side_effect=[long_text, answer]) as opened:
+            assert agent.call_model(cfg, [], True)['content'] == '你好'
+        requests = [json.loads(call.args[0].data) for call in opened.call_args_list]
+        assert long_text.closed and [r['tool_choice'] for r in requests] == ['required', 'auto']
+        assert requests[0]['stream'] and not requests[1].get('stream')
+        assert all(r['reasoning_effort'] == 'none' and r['temperature'] == 0.7 for r in requests)
+
+        call = {'id':'c1', 'type':'function', 'function':{'name':'get_latest_review', 'arguments':'{}'}}
+        parts = event({'tool_calls':[{'index':0, 'id':'c1', 'function':{'name':'get_latest_review', 'arguments':'{'}}]})
+        parts += event({'tool_calls':[{'index':0, 'function':{'arguments':'}'}}]}) + b'data: [DONE]\n'
+        with patch.object(agent.urllib.request, 'urlopen', return_value=BytesIO(parts)) as opened:
+            assert agent.call_model(cfg, [], True)['tool_calls'] == [call]
+            assert opened.call_count == 1
+
+        looped = '可以了。\n' + '還要幫忙嗎？\n' * 4
+        trimmed = '可以了。\n還要幫忙嗎？'
+        assert agent.trim_repeats(looped) == trimmed
+        assert agent.traditional('牙龈') == '牙齦'
+        client.post('/api/patients/reset', json={})
+        claimed = ask(client, '請查詢', reply='已經查詢。')
+        assert claimed['reply'].endswith(agent.NO_TOOL_NOTE)
+        assert [m['content'] for m in claimed['model_messages'] if m['role'] == 'user'] == ['請查詢', agent.NO_TOOL_NUDGE]
+        with patch.object(agent, 'MAX_ROUNDS', 1):
+            ran = ask(client, '看上次檢查', [('get_latest_review', {})], reply=looped)
+        assert ran['reply'] == trimmed
+        recalled = ask(client, '謝謝', reply=looped)
+        assert recalled['reply'] == trimmed
+        history = recalled['model_messages'][1:-1]
+        assert [m['role'] for m in history] == ['user', 'assistant', 'user', 'assistant', 'tool', 'assistant']
+        assert history[3]['tool_calls'][0]['id'] == history[4]['tool_call_id']
+        assert history[3]['tool_calls'][0]['function']['name'] == 'get_latest_review'
+        assert agent.NO_TOOL_NUDGE not in [m['content'] for m in history]
+        run = agent.AgentRun('test', '檢查')
+        run.reply = '字' * (agent.MEMORY_REPLY_CHARS + 1)
+        interrupted = [{'role':'assistant', 'content':'', 'tool_calls':[call, {**call, 'id':'c2'}]},
+                       {'role':'tool', 'tool_call_id':'c1', 'content':'字' * (agent.MEMORY_TOOL_CHARS + 1)}]
+        turn = agent.remembered_turn(run, interrupted)
+        assert turn[1]['tool_calls'] == [call] and len(turn[2]['content']) == agent.MEMORY_TOOL_CHARS
+        assert len(turn[-1]['content']) == agent.MEMORY_REPLY_CHARS
+        client.post('/api/patients/reset', json={})
+        assert len(ask(client, '你好', reply='你好')['model_messages']) == 2
+
 # The model is scripted (agent_harness), so this checks the agent loop and every guard on its tools, not model quality.
 with tempfile.TemporaryDirectory(dir=ROOT/'runtime') as folder:
  os.environ['MEDLINK_RUNTIME']=folder
@@ -11,6 +71,7 @@ with tempfile.TemporaryDirectory(dir=ROOT/'runtime') as folder:
  model=pharmacist_agent.call_model
  checks=[]
  with TestClient(asgi.app,base_url='http://127.0.0.1') as c:
+  check_ornith(c)
   patients=lambda:c.get('/api/patients').json()['patients']
   r=ask(c,'新病人，68歲男性，目前吃 Aspirin',[('create_patient',{'name':'王小華','age':68,'sex':'男'})])
   assert '姓名必須是藥師在對話中寫過的原文' in r['results'][0]['error'] and not patients() and r['patient'] is None
